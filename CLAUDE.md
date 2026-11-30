@@ -9,7 +9,12 @@ when saving to mem0, always tag with project:blaby-bowling-club
 
 A daily scraper that pulls Blaby Bowls Club's fixtures, results, and league-table data from three different bowls-league websites, renders the data as static HTML, and pushes the HTML to a GitHub Pages site. Runs unattended at 07:00 daily.
 
-**Where the daily run actually executes:** The project is checked out on both Andrew's MacBook Air and the Mac Mini (`ssh macmini`, 192.168.68.79). The Mac Mini is the host that does the scheduled run — the MacBook Air has no LaunchAgent installed for this project. See **Scheduling** below for the two different mechanisms.
+**Where the daily run actually executes:** The Mac Mini (`ssh macmini`, 192.168.68.79), from its checkout at `~/blaby-bowls`. It is the only machine that runs the scraper and pushes. The MacBook Air has no scheduled job for this project.
+
+**Checkouts (as of 2026-11-30):**
+- Mac Mini `~/blaby-bowls` — canonical, runs the 07:00 LaunchDaemon.
+- MacBook Air `~/Projects/blaby-bowls` — the dev/working copy (fresh clone, 2026-11-29). `assets/` in it is a symlink to the Mini's `/Volumes/SSD_1/blaby-bowls/assets` (raw website photos, videos, documents), excluded via `.git/info/exclude`. It only resolves while the Mini's SSD_1 share is mounted.
+- Stale, do not use: MacBook Air `~/blaby-bowls` and `/Volumes/SSD_1/blaby-bowls` (both far behind `origin/main`).
 
 Published at: https://andygoodger-svg.github.io/blaby-bowls/
 GitHub remote: `andygoodger-svg/blaby-bowls`
@@ -18,11 +23,11 @@ GitHub remote: `andygoodger-svg/blaby-bowls`
 
 - `scraper_mac.py` — **the scraper that's actually in use** (v3). Scrapes Hinckley via HTML, Leicester via `.docx` downloads, South Leics via the Google Sheets CSV export. Sends a Telegram ping on completion, then `git add/commit/push`es to GitHub Pages.
 - `scraper.py` — older v2, superseded. Leave it alone unless explicitly asked.
-- `scheduler.py` — long-running Python polling loop. Still in use on the Mac Mini (wrapped by `Blaby Scheduler.app`); not used on the MacBook Air.
+- `scheduler.py` — legacy long-running Python polling loop. **Not used** anywhere since 2026-05-24.
 - `run_scraper.sh` — shell wrapper that invokes the scraper via the local venv and appends stdout/stderr to `scraper.log`. Handy for manual runs.
-- `Blaby Scheduler.app` — Automator wrapper around `scheduler.py`. **This is what triggers the daily 07:00 run on the Mac Mini.** Registered with launchd as `application.com.apple.automator.Blaby-Scheduler.<...>` (visible via `launchctl list | grep -i blaby`). Not used on the MacBook Air.
-- `com.blaby.scraper.plist` — the LaunchAgent definition. Intended for the MacBook Air setup (installed at `~/Library/LaunchAgents/com.blaby.scraper.plist`). **Not installed on the Mac Mini** — the Mini uses the Automator app instead.
-- `setup_schedule.sh` — one-time installer for the LaunchAgent (bootstrap/enable via `launchctl`). MacBook Air only.
+- `Blaby Scheduler.app` — legacy Automator wrapper around `scheduler.py`. **Not used.**
+- `com.blaby.scraper.plist` — launchd job definition. On the Mac Mini the live copy is the LaunchDaemon at `/Library/LaunchDaemons/com.blaby.scraper.plist` (see **Scheduling**). Not installed on the MacBook Air.
+- `setup_schedule.sh` — old one-time installer for a user LaunchAgent. Not used; the Mini uses the LaunchDaemon instead.
 - `diagnose.sh` — quick diagnostic runner (tails the log, checks launchd state, runs scraper directly).
 - `venv/` — Python 3.14 virtualenv. **Use this** — do not create a new one. Interpreter at `venv/bin/python3`.
 - `index.html`, `fixtures.html`, `results.html`, `table-*.html` — generated output. Overwritten on each scraper run. Don't hand-edit.
@@ -30,24 +35,21 @@ GitHub remote: `andygoodger-svg/blaby-bowls`
 
 ## How to run things
 
+All of these run **on the Mac Mini** (`ssh macmini` first). Don't run the scraper from the MacBook Air checkout.
+
 ```bash
 # Manual scrape + publish (the real thing — will push to GitHub and ping Telegram)
 /Users/andrewgoodger/blaby-bowls/venv/bin/python3 /Users/andrewgoodger/blaby-bowls/scraper_mac.py
 
-# Trigger the LaunchAgent-scheduled run immediately (for testing the schedule)
-launchctl kickstart -k gui/$(id -u)/com.blaby.scraper
+# Trigger the scheduled run immediately (system LaunchDaemon, needs sudo)
+sudo launchctl kickstart -k system/com.blaby.scraper
 tail -f /Users/andrewgoodger/blaby-bowls/scraper.log
 
 # Inspect launchd state
-launchctl print gui/$(id -u)/com.blaby.scraper
-
-# Re-install / update the LaunchAgent after editing the plist
-/Users/andrewgoodger/blaby-bowls/setup_schedule.sh
-
-# Remove the LaunchAgent
-launchctl bootout gui/$(id -u)/com.blaby.scraper
-rm ~/Library/LaunchAgents/com.blaby.scraper.plist
+sudo launchctl print system/com.blaby.scraper
 ```
+
+After pushing a code change from the MacBook Air, run `git pull` in `~/blaby-bowls` on the Mini. It does not auto-pull its working tree before running.
 
 ## Secrets
 
@@ -73,7 +75,7 @@ There are **two scheduling setups** depending on which machine you're on.
 
 ### Multi-machine git divergence
 - Both machines push to the same `main` branch on GitHub. If you commit on the MacBook Air, the Mini's local main goes behind and the next 07:00 push will be rejected.
-- `scraper_mac.py`'s `git_push()` now does a `git pull --rebase origin main` before pushing (the fix in commit `37c3b08`, added 2026-05-19 after a push-failed Telegram from yesterday's 07:00 run on the Mini).
+- `scraper_mac.py`'s `git_push()` commits, then runs `git fetch origin` and `git rebase -X theirs origin/main` before pushing (added 2026-05-19 after a push-failed Telegram on the Mini). So a commit pushed from the Air won't block the Mini's next run.
 - If a push genuinely fails, `send_telegram()` posts: *"Blaby Bowls scraper ran at <ts> but push failed. Check logs."*
 - `RunAtLoad=false`, so installing/reloading the plist does not trigger a run.
 - No `pmset` wake/sleep schedule is used on this Mac (the user's other Mac used one; this one doesn't).
@@ -84,11 +86,11 @@ Every successful `scraper_mac.py` run ends with `git add -A && git commit -m "Au
 
 ## Diagnostics
 
-If the scraper stops working, run these in order:
+If the scraper stops working, run these in order on the Mac Mini:
 
 ```bash
 # 1. Check last exit code and run count
-launchctl print gui/$(id -u)/com.blaby.scraper | grep -E "state|exit|runs"
+sudo launchctl print system/com.blaby.scraper | grep -E "state|exit|runs"
 
 # 2. Check what the log says (launchd truncates on each run, so this is the last run only)
 cat ~/blaby-bowls/scraper.log
@@ -109,7 +111,7 @@ cat ~/blaby-bowls/scraper.log
 ## Conventions & gotchas
 
 - **Paths are absolute** everywhere. `OUTPUT_DIR = "/Users/andrewgoodger/blaby-bowls"` is hardcoded in `scraper_mac.py`. Don't make it relative — launchd runs with an unpredictable `cwd`.
-- **Project lives on the internal drive** at `~/blaby-bowls`. Previously on `/Volumes/SSD_1/blaby-bowls` (external SSD), but macOS Sandbox blocked launchd's `xpcproxy` from spawning binaries or opening log files on external volumes (exit code 78 / EX_CONFIG).
+- **On the Mini, the project lives on the internal drive** at `~/blaby-bowls`. Previously on `/Volumes/SSD_1/blaby-bowls` (external SSD), but macOS Sandbox blocked launchd's `xpcproxy` from spawning binaries or opening log files on external volumes (exit code 78 / EX_CONFIG).
 - **The `venv/bin/python3` symlink** targets Homebrew Python 3.14. If the user updates Homebrew or removes Python 3.14, the symlink breaks and the whole thing stops working. Fix by recreating the venv with whatever Python is installed.
 - **GitHub auth** uses `gh` CLI with the `andygoodger-svg` account via osxkeychain. If pushes start failing, run `gh auth login -h github.com` and sign in as `andygoodger-svg`.
 - **Season dates:** Hinckley opens early May; South Leics starts 28 April. Before then, the generated pages show "No data yet" placeholders — that's not a bug.
